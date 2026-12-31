@@ -98,6 +98,26 @@ def source_items(source):
         raise ValueError('Unknown source kind')
     return [dict(item, source=source['name']) for item in items if isinstance(item['url'], str) and re.match(r'^https?://[^/\s]+', item['url'], re.IGNORECASE) and item['title']]
 
+def source_error_reason(exc):
+    # Exception text may contain a credential-bearing URL or remote response text.
+    if isinstance(exc, urllib.error.HTTPError): return f'HTTP error {exc.code}'
+    if isinstance(exc, urllib.error.URLError):
+        if isinstance(exc.reason, str) and exc.reason.startswith('unknown url type:'):
+            return 'Network request failed (unknown url type)'
+        if isinstance(exc.reason, OSError): return f'Network request failed ({type(exc.reason).__name__})'
+        return 'Network request failed'
+    if isinstance(exc, ET.ParseError): return 'Invalid XML'
+    if isinstance(exc, json.JSONDecodeError): return 'Invalid JSON'
+    if isinstance(exc, UnicodeError): return 'Invalid text encoding'
+    if isinstance(exc, TimeoutError): return 'Request timed out'
+    if isinstance(exc, KeyError): return 'Missing expected data'
+    if isinstance(exc, ValueError):
+        if exc.args in (('Unknown source kind',), ('Response too large',)): return exc.args[0]
+        if exc.args and isinstance(exc.args[0], str) and exc.args[0].startswith('unknown url type:'):
+            return 'Network request failed (unknown url type)'
+        return 'Invalid source configuration or data'
+    return type(exc).__name__
+
 def start_look():
     with connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -126,7 +146,8 @@ def run_look(look_id):
                 rows = source_items(source)
                 counts.append({'name': source['name'], 'count': len(rows)})
                 items.extend(rows)
-            except Exception:  # noqa: BLE001 - one broken feed must not stop the others
+            except Exception as exc:  # noqa: BLE001 - one broken feed must not stop the others
+                print(f"Source {json.dumps(source['name'])} failed: {source_error_reason(exc)}", file=sys.stderr)
                 counts.append({'name': source['name'], 'count': None})
         with connect() as db:
             seen = {r[0] for r in db.execute('SELECT url FROM drafts')}

@@ -1,4 +1,5 @@
 import concurrent.futures
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -24,6 +26,10 @@ class Fake(BaseHTTPRequestHandler):
     status = 201
     def log_message(self, *args): pass
     def do_GET(self):
+        if self.path == "/unavailable":
+            self.send_response(503, "SYNTHETIC_PRIVATE_REMOTE_REASON"); self.end_headers(); return
+        if self.path == "/invalid-json":
+            self.send_response(200); self.end_headers(); self.wfile.write(b"{invalid"); return
         data = json.dumps({'hits':[{'title':'A useful item','url':'https://example.com/item','points':5},{'title':'Another item','url':'https://example.com/other'}]}).encode()
         self.send_response(200); self.end_headers(); self.wfile.write(data)
     def do_POST(self):
@@ -116,6 +122,51 @@ class Tests(unittest.TestCase):
         with patch.dict(os.environ, {'YES_OR_NO_GATEWAY':''}), patch.object(agent, 'request', side_effect=OSError):
             self.req(self.desk,'/decide',self.decision(agent.state(True)['waiting']),self.headers())
         self.assertIn('Nothing was sent', agent.state(True)['waiting']['error'])
+
+    def test_look_logs_failed_sources_without_leaking_details(self):
+        cfg = json.loads(self.cfg.read_text())
+        cfg['sources'] += [
+            {'name':'Unsupported', 'kind':'rss', 'url':self.url},
+            {'name':'Bad XML', 'kind':'atom', 'url':self.url},
+            {'name':'Bad JSON', 'kind':'hn', 'url':self.url+'/invalid-json'},
+            {'name':'Unavailable', 'kind':'hn', 'url':self.url+'/unavailable'},
+            {'name':'Bad\nURL', 'kind':'hn', 'url':'invalid://user:SYNTHETIC_PRIVATE_TOKEN@localhost/feed'},
+            {'name':'No scheme', 'kind':'hn', 'url':'SYNTHETIC_PRIVATE_TOKEN@localhost/feed'},
+        ]
+        self.cfg.write_text(json.dumps(cfg))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            agent.look()
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            'Source "Unsupported" failed: Unknown source kind',
+            'Source "Bad XML" failed: Invalid XML',
+            'Source "Bad JSON" failed: Invalid JSON',
+            'Source "Unavailable" failed: HTTP error 503',
+            'Source "Bad\\nURL" failed: Network request failed (unknown url type)',
+            'Source "No scheme" failed: Network request failed (unknown url type)',
+        ])
+        private = agent.state(True)
+        self.assertIsNone(private['last_look']['error'])
+        self.assertEqual(private['waiting']['source'], 'News')
+        _, public = self.req(self.public, '/state.json')
+        self.assertEqual(public['last_look']['sources'], [{'name':s['name'], 'count':2 if i == 0 else None} for i,s in enumerate(cfg['sources'])])
+        self.assertNotIn('error', public['last_look'])
+        self.assertNotIn('SYNTHETIC_PRIVATE', json.dumps(public))
+
+    def test_all_sources_failed_still_reports_existing_error(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(agent, 'source_items', side_effect=urllib.error.URLError('SYNTHETIC_PRIVATE_URL')),
+            redirect_stderr(stderr),
+            self.assertRaisesRegex(ValueError, 'All sources failed'),
+        ):
+            agent.look()
+        self.assertEqual(stderr.getvalue(), 'Source "News" failed: Network request failed\n')
+        self.assertFalse(self.log.exists())
+        private = agent.state(True)
+        self.assertIsNone(private['waiting'])
+        self.assertEqual(private['last_look']['error'], 'All sources failed.')
+        self.assertEqual(private['last_look']['sources'], [{'name':'News','count':None}])
 
     def test_model_failure_is_readable(self):
         with patch.dict(os.environ, {'YES_OR_NO_MODEL_CMD':'false'}), self.assertRaises(ValueError):
